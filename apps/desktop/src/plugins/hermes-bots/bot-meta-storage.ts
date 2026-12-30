@@ -31,6 +31,8 @@ export const BOT_META_MULTI_MACHINE_KEY = 'bot-meta-multi-machine'
 
 export let botMetaV2Active = false
 let botMetaV2Commit = Promise.resolve()
+/** The first load from disk, while it runs: until it settles `$botMeta` lacks the stored bots. */
+let botMetaLoad: null | Promise<boolean> = null
 const migratedLocalRoutes = new Map<string, ProfileRoute>()
 
 /** Exact bytes read from the server this session; null means a local edit
@@ -588,6 +590,12 @@ export function commitBotMetaV2(storage: BotMetaStorage | undefined, snapshot: B
 }
 
 export function persistBotMetaSnapshot(value: Record<string, BotMeta>, scoped = false): Promise<void> {
+  // Saving now would commit a generation without the bots still being loaded. The load merges this
+  // session's edits over the stored ones, so save that result instead.
+  if (botMetaLoad) {
+    return botMetaLoad.catch(() => false).then(() => persistBotMetaSnapshot($botMeta.get(), scoped))
+  }
+
   try {
     const storage = getPluginCtx()?.storage
     const useV2 = scoped || botMetaV2Active || Object.keys(value).some(key => key.includes('::'))
@@ -744,14 +752,33 @@ function hydrateBotMeta(snapshot: BotMetaSnapshot, remap: Map<string, string> | 
   return next
 }
 
-async function removeLegacyV1IfV2Verified(storage: BotMetaStorage | undefined): Promise<void> {
-  if (!storage || typeof storage.remove !== 'function') {
+/** v1 records v2 does not hold: a bot it never stored, or a photo it neither kept nor cleared. */
+function recordsMissingFromV2(v1: BotMetaSnapshot, v2: BotMetaSnapshot): BotMetaSnapshot {
+  return Object.fromEntries(
+    Object.entries(v1).filter(([name, meta]) => {
+      const stored = Object.entries(v2).filter(([key]) => key === name || key.endsWith(`::${name}`))
+
+      return !stored.length || (isInlineDataUrl(meta?.image) && stored.every(([, entry]) => entry?.image === undefined))
+    })
+  )
+}
+
+/** Retire the v1 copy once v2 is verified on disk. Records only v1 still holds stay there. */
+async function retireLegacyV1(storage: BotMetaStorage | undefined, v1: BotMetaSnapshot): Promise<void> {
+  if (!storage?.get || typeof storage.remove !== 'function') {
     return
   }
 
   try {
     if (await hasVerifiedCommittedV2(storage)) {
-      await storage.remove(BOT_META_V1_KEY)
+      const missing = recordsMissingFromV2(v1, (await storage.get(BOT_META_V2_KEY)) as BotMetaSnapshot)
+      const left = Object.keys(missing).length
+
+      if (!left) {
+        await storage.remove(BOT_META_V1_KEY)
+      } else if (left < Object.keys(v1).length) {
+        await storage.set(BOT_META_V1_KEY, missing)
+      }
     }
   } catch {
     /* best-effort cleanup of retired v1 copy */
@@ -841,7 +868,19 @@ async function readMigrationStorage(storage: BotMetaStorage | undefined): Promis
  *  there is one local source. A v1 name cannot identify a machine in a
  *  multi-source desktop, so the conservative result there is to retain v1 as
  *  rollback data and leave remote rows unpainted. */
-export async function migrateBotMeta(storage: BotMetaStorage | undefined = getPluginCtx()?.storage) {
+export function migrateBotMeta(storage: BotMetaStorage | undefined = getPluginCtx()?.storage): Promise<boolean> {
+  const load = loadBotMeta(storage).finally(() => {
+    if (botMetaLoad === load) {
+      botMetaLoad = null
+    }
+  })
+
+  botMetaLoad = load
+
+  return load
+}
+
+async function loadBotMeta(storage: BotMetaStorage | undefined): Promise<boolean> {
   const stored = await readMigrationStorage(storage)
 
   if (!stored) {
@@ -864,7 +903,7 @@ export async function migrateBotMeta(storage: BotMetaStorage | undefined = getPl
     // reached the server yet or may belong to an inactive machine. Reclaim any
     // lingering v1 copy only after reading v2 and its marker back from disk.
     if (stored.v1) {
-      await removeLegacyV1IfV2Verified(storage)
+      await retireLegacyV1(storage, stored.v1)
     }
 
     return true
@@ -923,7 +962,7 @@ export async function migrateBotMeta(storage: BotMetaStorage | undefined = getPl
   }
 
   // Delete v1 ONLY last, after v2 and its marker have been verified on disk.
-  await removeLegacyV1IfV2Verified(storage)
+  await retireLegacyV1(storage, stored.v1)
 
   migratedLocalRoutes.clear()
 

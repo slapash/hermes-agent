@@ -22,7 +22,8 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { hostMock } = vi.hoisted(() => ({
+const { ctxStorage, hostMock } = vi.hoisted(() => ({
+  ctxStorage: { current: undefined as unknown },
   hostMock: { agents: vi.fn(), profileRoutes: vi.fn() }
 }))
 
@@ -32,7 +33,10 @@ vi.mock('@hermes/plugin-sdk', async () => {
   return { atom, host: hostMock, queryClient: undefined, useQuery: vi.fn(), useValue: vi.fn() }
 })
 
-vi.mock('./shared', () => ({ getPluginCtx: () => null, ID: 'hermes-bots' }))
+vi.mock('./shared', () => ({
+  getPluginCtx: () => (ctxStorage.current ? { storage: ctxStorage.current } : null),
+  ID: 'hermes-bots'
+}))
 
 type Operation = ['remove', string] | ['set', string, unknown]
 
@@ -564,6 +568,65 @@ describe('avatar data URLs and retired v1 copies are reclaimed safely (#159315)'
 
     expect(await crossLaunchStorage.get('bot-meta-v2')).toEqual({
       'local::alpha': { image: photoA, title: 'Alpha' }
+    })
+  })
+
+  it('saves an edit made during the load together with the bots still loading', async () => {
+    const v1 = { beta: { image: png, title: 'Beta' }, ops: { image: png, title: 'Ops' } }
+    const storage = recordingStorage({ 'bot-meta': v1 })
+    let release: (union: unknown) => void = () => undefined
+    hostMock.agents.mockReturnValue(new Promise(resolve => (release = resolve)))
+    ctxStorage.current = storage
+
+    try {
+      const data = await loadData()
+      const loading = data.migrateBotMeta(storage)
+      await Promise.resolve()
+      const saved = { 'vps::worker': { color: '#0f0' } }
+      data.$botMeta.set(saved)
+      const saving = data.persistBotMetaSnapshot(saved, true)
+
+      release({
+        agents: [],
+        sources: [
+          { connectionId: 'local', kind: 'local' },
+          { connectionId: 'vps', kind: 'remote' }
+        ]
+      })
+      await Promise.all([loading, saving])
+      expect(await storage.get('bot-meta-v2')).toEqual({ ...v1, ...saved })
+
+      const reloaded = await loadData()
+      await reloaded.migrateBotMeta(storage)
+      expect(reloaded.$botMeta.get()).toEqual({ ...v1, ...saved })
+      expect(await storage.get('bot-meta')).toBeNull()
+    } finally {
+      ctxStorage.current = undefined
+    }
+  })
+
+  it('retires only the v1 records a partial v2 from an earlier build already holds', async () => {
+    const storage = recordingStorage({
+      'bot-meta': {
+        cleared: { image: png },
+        copied: { image: png },
+        photoless: { image: png, title: 'Photoless' },
+        unknown: { title: 'Unknown' }
+      },
+      'bot-meta-v2': {
+        'local::cleared': { image: null },
+        'local::copied': { image: png },
+        'local::photoless': { color: '#0f0' }
+      },
+      'bot-meta-v2-migrated': true
+    })
+
+    const { migrateBotMeta } = await loadData()
+    await migrateBotMeta(storage)
+
+    expect(await storage.get('bot-meta')).toEqual({
+      photoless: { image: png, title: 'Photoless' },
+      unknown: { title: 'Unknown' }
     })
   })
 })

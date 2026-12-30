@@ -231,8 +231,7 @@ export default {
     })
 
     // Hydrate persisted avatars/titles. Migration writes v2 only after a
-    // provable sole-local topology and deliberately leaves v1 untouched for
-    // one-version rollback.
+    // provable sole-local topology, then retires the v1 records v2 now holds.
     void migrateBotMeta(ctx.storage).catch(() => undefined)
 
     // The last selected bot, source-qualified. Restoring it is PRESENTATION
